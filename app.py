@@ -7,18 +7,33 @@ from fastapi import FastAPI, HTTPException
 from tradingagents.dataflows import interface
 from finnhub_vendor import get_finnhub_indicator, get_finnhub_stock
 
+# Register finnhub methods into runtime vendor router
 if "finnhub" not in interface.VENDOR_LIST:
     interface.VENDOR_LIST.append("finnhub")
 interface.VENDOR_METHODS["get_stock_data"]["finnhub"] = get_finnhub_stock
 interface.VENDOR_METHODS["get_indicators"]["finnhub"] = get_finnhub_indicator
 
-app = FastAPI()
+app = FastAPI(title="TradingAgents Finnhub Service")
 
 DEFAULT_ANALYSTS = ["market"]
 VALID_ANALYSTS = {"market", "fundamentals", "news", "sentiment"}
 
 _jobs: dict[str, dict] = {}
 _jobs_lock = threading.Lock()
+
+
+@app.get("/")
+def root():
+    return {
+        "status": "online",
+        "service": "tradingagents-finnhub",
+        "endpoints": {
+            "health": "/health",
+            "docs": "/docs",
+            "analyze_sample": "/analyze?ticker=NVDA&date=2026-08-28",
+            "status_lookup": "/analyze/{job_id}"
+        }
+    }
 
 
 @app.get("/health")
