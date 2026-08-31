@@ -93,6 +93,10 @@ def _start_job(ticker: str, date: str, analysts_param: str | None) -> dict:
             ),
         )
 
+    # Sanitize inputs from formatting backticks or trailing whitespace
+    clean_ticker = ticker.strip().upper().replace("`", "").replace("'", "").replace('"', "")
+    clean_date = date.strip().replace("`", "").replace("'", "").replace('"', "").split()[0]
+
     if analysts_param:
         analysts = [a.strip() for a in analysts_param.split(",") if a.strip()]
         invalid = [a for a in analysts if a not in VALID_ANALYSTS]
@@ -108,14 +112,14 @@ def _start_job(ticker: str, date: str, analysts_param: str | None) -> dict:
     with _jobs_lock:
         _jobs[job_id] = {
             "status": "running",
-            "ticker": ticker,
-            "date": date,
+            "ticker": clean_ticker,
+            "date": clean_date,
             "analysts": analysts,
             "started_at": datetime.now(timezone.utc).isoformat(),
         }
 
     thread = threading.Thread(
-        target=_run_analysis, args=(job_id, ticker, date, analysts), daemon=True
+        target=_run_analysis, args=(job_id, clean_ticker, clean_date, analysts), daemon=True
     )
     thread.start()
 

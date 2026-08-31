@@ -1,4 +1,5 @@
 import os
+import time
 from datetime import datetime, timedelta, timezone
 import numpy as np
 import pandas as pd
@@ -25,65 +26,98 @@ INDICATOR_DESCRIPTIONS = {
     "vwma": "VWMA: A moving average weighted by volume.",
 }
 
+# In-memory candle cache: (symbol_date) -> pd.DataFrame
+_CANDLE_CACHE: dict[str, pd.DataFrame] = {}
 
-def _fetch_finnhub_candles(symbol: str, start_dt: datetime, end_dt: datetime) -> pd.DataFrame:
+
+def _fetch_finnhub_candles(symbol: str, end_dt: datetime) -> pd.DataFrame:
+    """Fetches 500 days of OHLCV candles once and caches in memory."""
+    sym = symbol.upper().strip()
+    cache_key = f"{sym}_{end_dt.strftime('%Y-%m-%d')}"
+    if cache_key in _CANDLE_CACHE:
+        return _CANDLE_CACHE[cache_key].copy()
+
     api_key = os.environ.get("FINNHUB_API_KEY")
     if not api_key:
         raise VendorNotConfiguredError("FINNHUB_API_KEY is not configured.")
 
+    start_dt = end_dt - timedelta(days=500)
     from_ts = int(start_dt.replace(tzinfo=timezone.utc).timestamp())
     to_ts = int(end_dt.replace(tzinfo=timezone.utc).timestamp()) + 86399
 
     url = "https://finnhub.io/api/v1/stock/candle"
     params = {
-        "symbol": symbol.upper(),
+        "symbol": sym,
         "resolution": "D",
         "from": from_ts,
         "to": to_ts,
         "token": api_key,
     }
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+        "X-Finnhub-Token": api_key,
+    }
 
-    try:
-        response = requests.get(url, params=params, timeout=15)
-    except Exception as exc:
-        raise RuntimeError(f"Finnhub request failed: {exc}") from exc
+    max_retries = 3
+    last_err = None
 
-    if response.status_code == 429:
-        raise VendorRateLimitError("Finnhub rate limit reached (60 req/min).")
-    if response.status_code in (401, 403):
-        raise VendorNotConfiguredError("Invalid or unauthorized FINNHUB_API_KEY.")
-    if response.status_code != 200:
-        raise RuntimeError(f"Finnhub API returned status {response.status_code}: {response.text}")
+    for attempt in range(max_retries):
+        try:
+            response = requests.get(url, params=params, headers=headers, timeout=15)
 
-    data = response.json()
-    if data.get("s") == "no_data" or not data.get("t"):
-        raise NoMarketDataError(
-            symbol=symbol,
-            canonical=symbol,
-            detail=f"No candle data returned between {start_dt.strftime('%Y-%m-%d')} and {end_dt.strftime('%Y-%m-%d')}",
-        )
+            if response.status_code == 200:
+                data = response.json()
+                if data.get("s") == "no_data" or not data.get("t"):
+                    raise NoMarketDataError(
+                        symbol=sym,
+                        canonical=sym,
+                        detail=f"No candle data returned up to {end_dt.strftime('%Y-%m-%d')}",
+                    )
 
-    df = pd.DataFrame({
-        "timestamp": [
-            datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
-            for ts in data["t"]
-        ],
-        "open": data["o"],
-        "high": data["h"],
-        "low": data["l"],
-        "close": data["c"],
-        "volume": data["v"],
-    })
-    df["date_dt"] = pd.to_datetime(df["timestamp"])
-    df = df.sort_values("date_dt").reset_index(drop=True)
-    return df
+                df = pd.DataFrame({
+                    "timestamp": [
+                        datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d")
+                        for ts in data["t"]
+                    ],
+                    "open": data["o"],
+                    "high": data["h"],
+                    "low": data["l"],
+                    "close": data["c"],
+                    "volume": data["v"],
+                })
+                df["date_dt"] = pd.to_datetime(df["timestamp"])
+                df = df.sort_values("date_dt").reset_index(drop=True)
+                _CANDLE_CACHE[cache_key] = df
+                return df.copy()
+
+            if response.status_code == 429 or response.status_code == 503 or "rate limited" in response.text.lower():
+                if attempt < max_retries - 1:
+                    time.sleep(3 * (attempt + 1))
+                    continue
+                raise VendorRateLimitError("Finnhub/Cloudflare temporary rate limit reached.")
+
+            if response.status_code in (401, 403):
+                raise VendorNotConfiguredError("Invalid or unauthorized FINNHUB_API_KEY.")
+
+            raise RuntimeError(f"Finnhub API returned status {response.status_code}: {response.text[:200]}")
+
+        except (requests.RequestException, VendorRateLimitError) as exc:
+            last_err = exc
+            if attempt < max_retries - 1:
+                time.sleep(2 * (attempt + 1))
+                continue
+            raise
+
+    raise RuntimeError(f"Finnhub request failed after {max_retries} attempts: {last_err}")
 
 
 def get_finnhub_stock(symbol: str, start_date: str, end_date: str) -> str:
-    start_dt = datetime.strptime(start_date, "%Y-%m-%d")
+    start_date = str(start_date).strip().replace("`", "").replace("'", "")
+    end_date = str(end_date).strip().replace("`", "").replace("'", "")
     end_dt = datetime.strptime(end_date, "%Y-%m-%d")
 
-    df = _fetch_finnhub_candles(symbol, start_dt, end_dt)
+    df = _fetch_finnhub_candles(symbol, end_dt)
     filtered = df[(df["timestamp"] >= start_date) & (df["timestamp"] <= end_date)]
 
     if filtered.empty:
@@ -109,12 +143,12 @@ def get_finnhub_indicator(
     if indicator not in INDICATOR_DESCRIPTIONS:
         raise ValueError(f"Indicator {indicator} not supported.")
 
+    curr_date = str(curr_date).strip().replace("`", "").replace("'", "")
     curr_date_dt = datetime.strptime(curr_date, "%Y-%m-%d")
-    before_dt = curr_date_dt - timedelta(days=look_back_days)
+    before_dt = curr_date_dt - timedelta(days=int(look_back_days))
 
-    fetch_start_dt = before_dt - timedelta(days=400)
-    df = _fetch_finnhub_candles(symbol, fetch_start_dt, curr_date_dt)
-
+    # Pulls from in-memory cache instantly
+    df = _fetch_finnhub_candles(symbol, curr_date_dt)
     close = df["close"]
 
     if indicator == "close_50_sma":
