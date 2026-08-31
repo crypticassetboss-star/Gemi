@@ -1,0 +1,6 @@
+tradingagents @ git+https://github.com/TauricResearch/TradingAgents.git
+fastapi
+uvicorn
+requests
+pandas
+numpy
