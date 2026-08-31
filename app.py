@@ -27,12 +27,13 @@ def root():
     return {
         "status": "online",
         "service": "tradingagents-finnhub",
+        "provider": "google-free-tier",
         "endpoints": {
             "health": "/health",
             "docs": "/docs",
             "analyze_sample": "/analyze?ticker=NVDA&date=2026-08-28",
-            "status_lookup": "/analyze/{job_id}"
-        }
+            "status_lookup": "/analyze/{job_id}",
+        },
     }
 
 
@@ -48,8 +49,8 @@ def _run_analysis(job_id: str, ticker: str, date: str, analysts: list[str]):
 
         config = DEFAULT_CONFIG.copy()
         config["llm_provider"] = "google"
-        config["deep_think_llm"] = "gemini-2.5-flash"
-        config["quick_think_llm"] = "gemini-2.5-flash"
+        config["deep_think_llm"] = "gemini-3.6-flash"
+        config["quick_think_llm"] = "gemini-3.6-flash"
 
         config["data_vendors"] = {
             **config.get("data_vendors", {}),
